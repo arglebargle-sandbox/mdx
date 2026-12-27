@@ -29,10 +29,10 @@ pub fn open_repo_for_path(path: &Path) -> Result<Option<RepoContext>> {
         Err(_) => return Ok(None),
     };
 
-    // Get working directory
-    let workdir = match repo.workdir() {
-        Some(wd) => wd.to_path_buf(),
-        None => return Ok(None), // Bare repo
+    // Canonicalize both sides of strip_prefix: on Windows gix may return
+    // a regular drive path while canonicalize() returns a verbatim path.
+    let Some(workdir) = repo.workdir().and_then(|wd| wd.canonicalize().ok()) else {
+        return Ok(None);
     };
 
     // Compute relative path from workdir to file
@@ -53,30 +53,18 @@ pub fn open_repo_for_path(path: &Path) -> Result<Option<RepoContext>> {
     }))
 }
 
-/// Check if a path should be excluded from git diff display
-///
-/// Returns true if the file should be skipped.
-/// For simplicity and reliability, we only show git diff for tracked files (in the index).
-/// Untracked files are treated as if they were ignored for diff purposes.
+/// Only show diffs for paths present in the index.
 #[cfg(feature = "git")]
 fn is_path_ignored(repo: &gix::Repository, rel_path: &Path) -> bool {
-    use bstr::ByteSlice;
-
-    // Check if path is in index (tracked files are never ignored)
-    if let Ok(index) = repo.index() {
-        // Convert Path to BStr for gix API
-        let path_str = rel_path.to_string_lossy();
-        let path_bytes = path_str.as_bytes();
-        if index.entry_by_path(path_bytes.as_bstr()).is_some() {
-            // File is tracked in git index - show diff
-            return false;
-        }
-    }
-
-    // File is not tracked - don't show diff for untracked files
-    // This is a simple, conservative approach that works reliably without
-    // needing complex .gitignore pattern matching
-    true
+    let Ok(index) = repo.index() else {
+        return true;
+    };
+    let Ok(path) = gix::path::try_into_bstr(rel_path) else {
+        return true;
+    };
+    // Git uses slashes on Windows. On Unix a backslash can be part of a name.
+    let index_path = gix::path::to_unix_separators_on_windows(path);
+    index.entry_by_path(index_path.as_ref()).is_none()
 }
 
 #[cfg(not(feature = "git"))]
@@ -171,6 +159,54 @@ mod tests {
     use crate::diff::{diff_gutter_from_text, DiffMark, MAX_DIFF_BYTES};
     use gix::object::tree::EntryKind;
 
+    fn commit_tree(repo: &gix::Repository, tree: gix::objs::Tree) -> Result<()> {
+        let id = repo.write_object(tree)?;
+        let author = gix::actor::SignatureRef {
+            name: "Test".into(),
+            email: "test@example.com".into(),
+            time: "1000000000 +0000",
+        };
+        repo.commit_as(author, author, "HEAD", "base", id, None::<gix::ObjectId>)?;
+        repo.index_from_tree(&id)?.write(Default::default())?;
+        Ok(())
+    }
+
+    #[test]
+    fn diff_finds_tracked_files_in_subdirectories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = gix::init(dir.path())?;
+        let mut docs = gix::objs::Tree::empty();
+        docs.entries.push(gix::objs::tree::Entry {
+            mode: EntryKind::Blob.into(),
+            filename: "guide.md".into(),
+            oid: repo.write_blob("old\n")?.detach(),
+        });
+        let mut tree = gix::objs::Tree::empty();
+        tree.entries.push(gix::objs::tree::Entry {
+            mode: EntryKind::Tree.into(),
+            filename: "docs".into(),
+            oid: repo.write_object(docs)?.detach(),
+        });
+        commit_tree(&repo, tree)?;
+
+        let docs = dir.path().join("docs");
+        std::fs::create_dir(&docs)?;
+        let path = docs.join("guide.md");
+        let current = "new\n";
+        std::fs::write(&path, current)?;
+        let base = get_base_text_gix(&path)?.expect("tracked nested file");
+        assert_eq!(base, "old\n");
+        assert_eq!(
+            diff_gutter_from_text(&base, current).get(0),
+            DiffMark::Modified
+        );
+
+        let untracked = docs.join("untracked.md");
+        std::fs::write(&untracked, current)?;
+        assert!(get_base_text_gix(&untracked)?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn diff_skips_oversized_head_but_keeps_normal_changes() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -187,14 +223,7 @@ mod tests {
                 oid: oid.detach(),
             });
         }
-        let id = repo.write_object(tree)?;
-        let author = gix::actor::SignatureRef {
-            name: "Test".into(),
-            email: "test@example.com".into(),
-            time: "1000000000 +0000",
-        };
-        repo.commit_as(author, author, "HEAD", "base", id, None::<gix::ObjectId>)?;
-        repo.index_from_tree(&id)?.write(Default::default())?;
+        commit_tree(&repo, tree)?;
 
         let large_path = dir.path().join("large.md");
         let small_path = dir.path().join("small.md");
