@@ -51,6 +51,15 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Check Windows installer syntax
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $errors = $null
+          $path = (Resolve-Path -LiteralPath 'scripts/install.ps1').Path
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$null, [ref]$errors)
+          if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:

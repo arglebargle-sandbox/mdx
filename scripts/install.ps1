@@ -1,5 +1,5 @@
 # MDX installer for Windows
-# Usage: iwr -useb https://raw.githubusercontent.com/michiel/mdx/main/install.ps1 | iex
+# Usage: iwr -useb https://raw.githubusercontent.com/michiel/mdx/main/scripts/install.ps1 | iex
 
 $ErrorActionPreference = 'Stop'
 
@@ -54,7 +54,7 @@ try {
 }
 
 Write-Host ""
-Write-Host "✓ mdx installed successfully to $installPath" -ForegroundColor Green
+Write-Host "mdx installed successfully to $installPath" -ForegroundColor Green
 Write-Host ""
 
 # Check if install dir is in PATH
@@ -66,10 +66,10 @@ if ($userPath -notlike "*$installDir*") {
         "$userPath;$installDir",
         "User"
     )
-    Write-Host "✓ PATH updated. Restart your terminal for changes to take effect." -ForegroundColor Green
+    Write-Host "PATH updated. Restart your terminal for changes to take effect." -ForegroundColor Green
     Write-Host ""
     Write-Host "To use mdx immediately in this session, run:" -ForegroundColor Cyan
-    Write-Host "  `$env:Path += `;$installDir`" -ForegroundColor White
+    Write-Host '  $env:Path += ";$env:LOCALAPPDATA\mdx"' -ForegroundColor White
 } else {
     Write-Host "Run 'mdx --help' to get started" -ForegroundColor Cyan
 }
