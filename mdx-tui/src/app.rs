@@ -1468,8 +1468,22 @@ impl App {
         }
     }
 
+    fn check_external_commands(&self) -> anyhow::Result<()> {
+        if self.config.security.safe_mode {
+            anyhow::bail!("External commands are disabled (security.safe_mode = true)");
+        }
+        if self.config.security.no_exec {
+            anyhow::bail!("External commands are disabled (security.no_exec = true)");
+        }
+        Ok(())
+    }
+
     /// Enter visual command mode (press '|' while in visual line mode)
     pub fn enter_visual_command_mode(&mut self) {
+        if let Err(error) = self.check_external_commands() {
+            self.set_error_message(error.to_string());
+            return;
+        }
         if let Some(pane) = self.panes.focused_pane_mut() {
             if pane.view.mode == Mode::VisualLine {
                 pane.view.mode = Mode::VisualCommand;
@@ -1498,24 +1512,30 @@ impl App {
 
     /// Execute the buffered command with the current visual selection as STDIN
     pub fn run_visual_command(&mut self) {
+        self.run_visual_command_with(Self::execute_shell_command);
+    }
+
+    fn run_visual_command_with(&mut self, execute: impl FnOnce(&str, &str) -> String) {
+        // Recheck at submission even if the user could enter command mode.
+        if let Err(error) = self.check_external_commands() {
+            self.cancel_visual_command();
+            self.set_error_message(error.to_string());
+            return;
+        }
         let command_line = self.visual_command_buffer.trim().to_string();
         let output_text = if command_line.is_empty() {
             "Command cannot be empty".to_string()
         } else if let Some(selection) = self.visual_selection_text() {
-            self.execute_shell_command(&command_line, &selection)
+            execute(&command_line, &selection)
         } else {
             "Visual selection is missing".to_string()
         };
 
         self.command_output = Some(CommandOutput {
-            command: command_line.clone(),
+            command: command_line,
             output: output_text,
         });
-
-        if let Some(pane) = self.panes.focused_pane_mut() {
-            pane.view.mode = Mode::VisualLine;
-        }
-        self.visual_command_buffer.clear();
+        self.cancel_visual_command();
     }
 
     /// Get the text encompassed by the current visual selection
@@ -1533,7 +1553,7 @@ impl App {
         Some(text)
     }
 
-    fn execute_shell_command(&self, command: &str, input: &str) -> String {
+    fn execute_shell_command(command: &str, input: &str) -> String {
         let mut cmd = if cfg!(windows) {
             let mut c = Command::new("cmd");
             c.arg("/C");
@@ -1620,16 +1640,14 @@ impl App {
 
     /// Open the current file in an external editor
     pub fn open_in_editor(&self) -> anyhow::Result<()> {
-        use crate::editor;
+        self.open_in_editor_with(crate::editor::launch_editor)
+    }
 
-        if self.config.security.no_exec {
-            anyhow::bail!("External editor execution is disabled (security.no_exec = true)");
-        }
-
-        if self.config.security.safe_mode {
-            anyhow::bail!("External commands are disabled (security.safe_mode = true)");
-        }
-
+    fn open_in_editor_with(
+        &self,
+        launch: impl FnOnce(&str, &[String], &std::path::Path, usize) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.check_external_commands()?;
         let pane = self
             .panes
             .focused_pane()
@@ -1639,12 +1657,10 @@ impl App {
         let line = pane.view.cursor_line + 1;
 
         // Resolve editor command
-        let command = editor::resolve_editor_command(&self.config.editor.command);
+        let command = crate::editor::resolve_editor_command(&self.config.editor.command);
 
         // Launch editor (terminal suspend/restore handled by caller)
-        editor::launch_editor(&command, &self.config.editor.args, &self.doc.path, line)?;
-
-        Ok(())
+        launch(&command, &self.config.editor.args, &self.doc.path, line)
     }
 
     /// Search for text in the document
@@ -2290,24 +2306,63 @@ mod tests {
     }
 
     #[test]
-    fn security_no_exec_blocks_editor() {
-        let mut config = Config::default();
-        config.security.no_exec = true;
-        let doc = create_test_doc(1);
-        let app = App::new(config, doc, vec![]);
+    fn security_blocks_editor_and_visual_commands_before_launch() {
+        for (safe_mode, no_exec, reason) in [
+            (true, true, "security.safe_mode"),
+            (true, false, "security.safe_mode"),
+            (false, true, "security.no_exec"),
+        ] {
+            let mut config = Config::default();
+            config.security.safe_mode = safe_mode;
+            config.security.no_exec = no_exec;
+            let mut app = App::new(config, create_test_doc(1), vec![]);
+            let error = app
+                .open_in_editor_with(|_, _, _, _| panic!("editor launched"))
+                .unwrap_err();
+            assert!(error.to_string().contains(reason));
 
-        let result = app.open_in_editor();
-        assert!(result.is_err());
+            app.enter_visual_line_mode();
+            app.enter_visual_command_mode();
+            assert_eq!(
+                app.panes.focused_pane().unwrap().view.mode,
+                Mode::VisualLine
+            );
+            let (message, kind) = app.status_message.take().unwrap();
+            assert_eq!(kind, StatusMessageKind::Error);
+            assert!(message.contains(reason));
+
+            // A buffered command must still respect the policy at submission.
+            app.panes.focused_pane_mut().unwrap().view.mode = Mode::VisualCommand;
+            app.visual_command_buffer.push_str("filter");
+            app.run_visual_command_with(|_, _| panic!("shell launched"));
+            assert!(app.command_output.is_none());
+            assert!(app.visual_command_buffer.is_empty());
+            assert!(app.status_message.unwrap().0.contains(reason));
+            assert_eq!(
+                app.panes.focused_pane().unwrap().view.mode,
+                Mode::VisualLine
+            );
+        }
     }
 
     #[test]
-    fn security_safe_mode_blocks_editor() {
+    fn unrestricted_visual_command_receives_selected_lines() {
         let mut config = Config::default();
-        config.security.safe_mode = true;
-        let doc = create_test_doc(1);
-        let app = App::new(config, doc, vec![]);
-
-        let result = app.open_in_editor();
-        assert!(result.is_err());
+        config.security.safe_mode = false;
+        config.security.no_exec = false;
+        let mut app = App::new(config, create_test_doc(2), vec![]);
+        app.enter_visual_line_mode();
+        app.enter_visual_command_mode();
+        assert_eq!(
+            app.panes.focused_pane().unwrap().view.mode,
+            Mode::VisualCommand
+        );
+        app.visual_command_buffer.push_str("filter");
+        app.run_visual_command_with(|command, input| {
+            assert_eq!(command, "filter");
+            assert_eq!(input, "Line 1\n");
+            "output".to_owned()
+        });
+        assert_eq!(app.command_output.unwrap().output, "output");
     }
 }

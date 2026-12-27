@@ -123,7 +123,9 @@ curl https://example.com/doc.md | mdx
 - Press `?` to see all keybindings
 - Press `q` to quit
 
-The application uses `$EDITOR` by default for external editing. Configure a custom editor in `mdx.yaml`.
+The editor and visual commands (`V`, then `|`) require both `security.safe_mode` and
+`security.no_exec` to be false. Use `mdx --insecure FILE` only with trusted content.
+The editor defaults to `$EDITOR`. Configure a custom editor in `mdx.toml`.
 
 ## Keybindings
 
@@ -218,7 +220,7 @@ args = ["+{line}", "{file}"]  # {line} and {file} are replaced at runtime
 # Security options (secure defaults)
 [security]
 safe_mode = true   # Sanitise terminal output, disable external commands, and turn off images
-no_exec = true     # Disable external editor execution (use --insecure to override)
+no_exec = true     # Block the editor and visual commands even when safe_mode is false
 
 # File watching settings
 [watch]
