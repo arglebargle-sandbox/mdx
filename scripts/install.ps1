@@ -1,75 +1,112 @@
 # MDX installer for Windows
 # Usage: iwr -useb https://raw.githubusercontent.com/michiel/mdx/main/scripts/install.ps1 | iex
 
-$ErrorActionPreference = 'Stop'
+# Keep preferences and variables local even when the caller pipes this script to iex.
+& {
+    $ErrorActionPreference = 'Stop'
+    Write-Host "Downloading latest mdx release for Windows..." -ForegroundColor Cyan
 
-Write-Host "Downloading latest mdx release for Windows..." -ForegroundColor Cyan
-
-# Get latest release info
-$latestUrl = "https://api.github.com/repos/michiel/mdx/releases/latest"
-try {
-    $release = Invoke-RestMethod -Uri $latestUrl
-} catch {
-    Write-Host "Error: Could not fetch latest release information" -ForegroundColor Red
-    Write-Host $_.Exception.Message -ForegroundColor Red
-    exit 1
-}
-
-if ($release.message) {
-    if ($release.message -match "API rate limit exceeded") {
-        Write-Host "Error: GitHub API rate limit exceeded. Try again later or set a token:" -ForegroundColor Red
-        Write-Host "  `$env:GITHUB_TOKEN = '...'" -ForegroundColor Yellow
-    } else {
-        Write-Host "Error: GitHub API response error:" -ForegroundColor Red
-        Write-Host $release.message -ForegroundColor Red
+    $latestUrl = "https://api.github.com/repos/michiel/mdx/releases/latest"
+    try {
+        $release = Invoke-RestMethod -UseBasicParsing -Uri $latestUrl
+    } catch {
+        throw "Could not fetch latest release information: $($_.Exception.Message)"
     }
-    exit 1
-}
+    if ($release.PSObject.Properties['message']) {
+        throw "GitHub API error: $($release.message)"
+    }
 
-# Find Windows asset
-$asset = $release.assets | Where-Object { $_.name -eq "mdx-windows-x86_64.exe" }
-if (-not $asset) {
-    Write-Host "Error: Could not find Windows binary in latest release" -ForegroundColor Red
-    exit 1
-}
+    $asset = $release.assets | Where-Object { $_.name -eq "mdx-windows-x86_64.exe" }
+    if (-not $asset) {
+        throw "Could not find Windows binary in latest release"
+    }
+    $expectedSize = [long]$asset.size
+    if ($expectedSize -le 0) {
+        throw "Missing or invalid Windows binary size in latest release"
+    }
 
-$downloadUrl = $asset.browser_download_url
-Write-Host "Downloading from: $downloadUrl" -ForegroundColor Gray
+    $installDir = Join-Path $env:LOCALAPPDATA 'mdx'
+    $installPath = Join-Path $installDir 'mdx.exe'
+    [void][IO.Directory]::CreateDirectory($installDir)
 
-# Determine install directory
-$installDir = "$env:LOCALAPPDATA\mdx"
-if (-not (Test-Path $installDir)) {
-    New-Item -ItemType Directory -Path $installDir -Force | Out-Null
-}
+    # Stage on the same volume. Windows PowerShell can silently accept a short response.
+    $tempPath = Join-Path $installDir ([IO.Path]::GetRandomFileName())
+    Write-Host "Downloading from: $($asset.browser_download_url)" -ForegroundColor Gray
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $tempPath
+        $size = [IO.FileInfo]::new($tempPath).Length
+        if ($size -ne $expectedSize) {
+            throw "Download size mismatch: expected $expectedSize bytes, received $size"
+        }
 
-$installPath = Join-Path $installDir "mdx.exe"
+        if ([IO.File]::Exists($installPath)) {
+            # PowerShell converts $null to an empty string for the backup filename.
+            [IO.File]::Replace($tempPath, $installPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($tempPath, $installPath)
+        }
+    } finally {
+        [IO.File]::Delete($tempPath)
+    }
 
-# Download binary
-try {
-    Invoke-WebRequest -Uri $downloadUrl -OutFile $installPath
-} catch {
-    Write-Host "Error: Download failed" -ForegroundColor Red
-    Write-Host $_.Exception.Message -ForegroundColor Red
-    exit 1
-}
+    Write-Host ""
+    Write-Host "$([char]0x2713) mdx installed successfully to $installPath" -ForegroundColor Green
+    Write-Host ""
 
-Write-Host ""
-Write-Host "$([char]0x2713) mdx installed successfully to $installPath" -ForegroundColor Green
-Write-Host ""
+    # Preserve both expandable entries like %JAVA_HOME%\bin and literal percent signs.
+    $key = Get-Item -LiteralPath 'HKCU:\Environment'
+    try {
+        $userPath = $key.GetValue('Path', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        if ($null -eq $userPath) {
+            $userPath = ''
+            $pathType = 'ExpandString'
+        } else {
+            $pathType = $key.GetValueKind('Path')
+        }
+    } finally {
+        $key.Dispose()
+    }
+    # Expand only for comparison, and only if Windows would expand this value.
+    $searchPath = switch ($pathType) {
+        'ExpandString' { [Environment]::ExpandEnvironmentVariables($userPath) }
+        'String' { $userPath }
+        default { throw "Unexpected user PATH registry type: $pathType" }
+    }
+    foreach ($entry in $searchPath -split ';') {
+        if ($entry.Trim().Trim('"').TrimEnd('\') -ieq $installDir) {
+            Write-Host "Run 'mdx --help' to get started" -ForegroundColor Cyan
+            return
+        }
+    }
 
-# Check if install dir is in PATH
-$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if ($userPath -notlike "*$installDir*") {
     Write-Host "Adding $installDir to PATH..." -ForegroundColor Yellow
-    [Environment]::SetEnvironmentVariable(
-        "Path",
-        "$userPath;$installDir",
-        "User"
-    )
+    if ($userPath -and !$userPath.EndsWith(';')) {
+        $userPath += ';'
+    }
+    Set-ItemProperty -LiteralPath 'HKCU:\Environment' -Name Path -Type $pathType -Value "$userPath$installDir"
+
+    # Notify Explorer of the registry change so new terminals pick up the updated PATH.
+    $notified = $false
+    try {
+        if (-not ('Mdx.EnvironmentChange' -as [type])) {
+            Add-Type -Namespace Mdx -Name EnvironmentChange -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, IntPtr wParam,
+    string lParam, uint flags, uint timeout, IntPtr result);
+'@
+        }
+        # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
+        $result = [Mdx.EnvironmentChange]::SendMessageTimeout(0xffff, 0x1a, 0, 'Environment', 2, 1000, 0)
+        $notified = $result -ne [IntPtr]::Zero
+    } catch {
+        Write-Verbose $_.Exception.Message
+    }
+    if (!$notified) {
+        Write-Warning "Could not notify Windows of the PATH change. Sign out and back in if necessary."
+    }
+
     Write-Host "$([char]0x2713) PATH updated. Restart your terminal for changes to take effect." -ForegroundColor Green
     Write-Host ""
     Write-Host "To use mdx immediately in this session, run:" -ForegroundColor Cyan
     Write-Host '  $env:Path += ";$env:LOCALAPPDATA\mdx"' -ForegroundColor White
-} else {
-    Write-Host "Run 'mdx --help' to get started" -ForegroundColor Cyan
 }
