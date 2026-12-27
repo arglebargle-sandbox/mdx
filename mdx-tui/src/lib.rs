@@ -40,18 +40,17 @@ pub use event::AppEvent;
 
 /// Run the TUI application
 pub fn run(mut app: App) -> Result<()> {
-    let mut terminal = terminal::init().context("Failed to initialize terminal")?;
-
-    // Main event loop
-    let result = run_loop(&mut terminal, &mut app);
-
-    // Always restore terminal, even if run_loop fails
-    terminal::restore().context("Failed to restore terminal")?;
-
-    result
+    let (mut terminal, mut guard) =
+        terminal::init_guarded().context("Failed to initialize terminal")?;
+    let result = run_loop(&mut terminal, &mut guard, &mut app);
+    result.and(guard.restore().context("Failed to restore terminal"))
 }
 
-fn run_loop(terminal: &mut terminal::Tui, app: &mut App) -> Result<()> {
+fn run_loop(
+    terminal: &mut terminal::Tui,
+    guard: &mut terminal::RestoreGuard,
+    app: &mut App,
+) -> Result<()> {
     loop {
         let term_size = terminal.size()?;
 
@@ -90,14 +89,15 @@ fn run_loop(terminal: &mut terminal::Tui, app: &mut App) -> Result<()> {
                         match action {
                             input::Action::OpenEditor => {
                                 // Suspend terminal
-                                terminal::restore()
+                                guard
+                                    .restore()
                                     .context("Failed to restore terminal for editor")?;
 
                                 // Launch editor
                                 let editor_result = app.open_in_editor();
 
                                 // Restore terminal
-                                *terminal = terminal::init()
+                                (*terminal, *guard) = terminal::init_guarded()
                                     .context("Failed to reinitialize terminal after editor")?;
 
                                 // Handle editor errors (after terminal is restored)
