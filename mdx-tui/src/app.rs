@@ -316,6 +316,8 @@ pub struct MouseLayout {
 /// Main application state
 pub struct App {
     pub config: Config,
+    /// CLI override for this session only. Options always edit the saved preferences.
+    pub insecure: bool,
     pub doc: Document,
     pub front_matter: Option<FrontMatter>,
     pub panes: PaneManager,
@@ -413,6 +415,7 @@ impl App {
 
         let mut app = Self {
             config,
+            insecure: false,
             doc,
             front_matter: None,
             panes,
@@ -580,23 +583,17 @@ impl App {
 
     /// Save options to config file (Save button)
     pub fn save_options(&mut self) -> anyhow::Result<()> {
+        self.save_options_with(Config::save_to_file)
+    }
+
+    fn save_options_with(
+        &mut self,
+        save: impl FnOnce(&Config) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         if let Some(dialog) = &self.options_dialog {
-            let new_config = dialog.get_config();
-            // Save to file
-            mdx_core::Config::save_to_file(&new_config)?;
-            // Apply changes
-            self.config = new_config;
-            self.refresh_front_matter_info();
-            self.enforce_rendered_bounds();
-            // Update theme if it changed
-            if self.config.theme != self.theme_variant {
-                self.theme_variant = self.config.theme;
-                self.theme = crate::theme::Theme::for_variant(self.theme_variant);
-            }
-            // Update TOC visibility
-            self.show_toc = self.config.toc.enabled;
+            save(&dialog.editing_config)?;
+            self.apply_options();
         }
-        self.options_dialog = None;
         Ok(())
     }
 
@@ -1468,11 +1465,15 @@ impl App {
         }
     }
 
+    pub(crate) fn safe_mode(&self) -> bool {
+        self.config.security.safe_mode && !self.insecure
+    }
+
     fn check_external_commands(&self) -> anyhow::Result<()> {
-        if self.config.security.safe_mode {
+        if self.safe_mode() {
             anyhow::bail!("External commands are disabled (security.safe_mode = true)");
         }
-        if self.config.security.no_exec {
+        if self.config.security.no_exec && !self.insecure {
             anyhow::bail!("External commands are disabled (security.no_exec = true)");
         }
         Ok(())
@@ -2303,6 +2304,48 @@ mod tests {
                 // Clipboard might not be available in test environment
             }
         }
+    }
+
+    #[test]
+    fn saving_options_does_not_persist_the_insecure_flag() -> anyhow::Result<()> {
+        let mut app = App::new(Config::default(), create_test_doc(1), vec![]);
+        app.insecure = true;
+        app.check_external_commands()?;
+        assert!(!app.safe_mode());
+
+        app.open_options();
+        app.options_dialog.as_mut().unwrap().toggle_current(); // Theme
+        let file = NamedTempFile::new()?;
+        app.save_options_with(|config| {
+            std::fs::write(file.path(), toml::to_string_pretty(config)?)?;
+            Ok(())
+        })?;
+        assert_eq!(app.theme_variant, ThemeVariant::Light);
+        app.check_external_commands()?;
+
+        let saved = Config::load_from(file.path())?;
+        assert_eq!(saved.theme, ThemeVariant::Light);
+        assert!(saved.security.safe_mode);
+        assert!(saved.security.no_exec);
+        let restarted = App::new(saved, create_test_doc(1), vec![]);
+        assert!(restarted.check_external_commands().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn insecure_session_saves_explicit_security_edits_only() -> anyhow::Result<()> {
+        let mut app = App::new(Config::default(), create_test_doc(1), vec![]);
+        app.insecure = true;
+        app.open_options();
+        let dialog = app.options_dialog.as_mut().unwrap();
+        dialog.editing_config.security.no_exec = false;
+        app.apply_options();
+        app.open_options();
+        app.save_options_with(|config| {
+            assert!(config.security.safe_mode);
+            assert!(!config.security.no_exec);
+            Ok(())
+        })
     }
 
     #[test]

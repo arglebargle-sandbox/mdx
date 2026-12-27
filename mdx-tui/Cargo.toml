@@ -48,3 +48,4 @@ imagesize = { version = "0.14", optional = true }
 
 [dev-dependencies]
 tempfile = "3.14"
+toml = { workspace = true }

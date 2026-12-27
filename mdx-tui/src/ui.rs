@@ -466,7 +466,7 @@ fn render_markdown(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect
 
         // Check for image rendering
         #[cfg(feature = "images")]
-        if !in_code_block && app.config.images.enabled && !app.config.security.safe_mode {
+        if !in_code_block && app.config.images.enabled && !app.safe_mode() {
             // Check if there's an image on this line (clone to avoid borrow issues)
             let image_opt = app
                 .doc
@@ -2736,7 +2736,11 @@ fn render_options_dialog(frame: &mut Frame, app: &App) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Options - Press O or Esc to close ")
+                .title(if app.insecure {
+                    " Options (--insecure overrides security this session) "
+                } else {
+                    " Options - Press O or Esc to close "
+                })
                 .title_style(
                     Style::default()
                         .fg(Color::Cyan)
@@ -2806,8 +2810,8 @@ fn try_load_image(
     use mdx_core::image::ImageSource;
 
     // Resolve image source
-    let allow_absolute = app.config.images.allow_absolute && !app.config.security.safe_mode;
-    let allow_remote = app.config.images.allow_remote && !app.config.security.safe_mode;
+    let allow_absolute = app.config.images.allow_absolute && !app.safe_mode();
+    let allow_remote = app.config.images.allow_remote && !app.safe_mode();
     let source = image.resolve_with_policy(&app.doc.path, allow_absolute, allow_remote);
 
     let source = match source {

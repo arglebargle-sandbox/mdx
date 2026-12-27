@@ -125,6 +125,8 @@ curl https://example.com/doc.md | mdx
 
 The editor and visual commands (`V`, then `|`) require both `security.safe_mode` and
 `security.no_exec` to be false. Use `mdx --insecure FILE` only with trusted content.
+The flag overrides both settings for this session. The Options dialog still shows
+your preferences for future launches. Save keeps them unless you edit them.
 The editor defaults to `$EDITOR`. Configure a custom editor in `mdx.toml`.
 
 ## Keybindings

@@ -26,7 +26,7 @@ struct ViewArgs {
     #[arg(value_name = "FILE")]
     file: Option<PathBuf>,
 
-    /// Disable security restrictions (use for trusted content only)
+    /// Disable security restrictions for this session (trusted content only)
     #[arg(long)]
     insecure: bool,
 }
@@ -75,12 +75,9 @@ fn run() -> Result<()> {
     });
 
     // Load configuration
-    let (mut config, mut warnings) = Config::load().context("Failed to load configuration")?;
+    let (config, mut warnings) = Config::load().context("Failed to load configuration")?;
 
-    // Override security settings if --insecure flag is set
     if view_args.insecure {
-        config.security.safe_mode = false;
-        config.security.no_exec = false;
         // Clear security warnings when using --insecure
         warnings.clear();
     }
@@ -97,7 +94,8 @@ fn run() -> Result<()> {
     warnings.extend(doc_warnings);
 
     // Create app with warnings
-    let app = App::new(config, doc, warnings);
+    let mut app = App::new(config, doc, warnings);
+    app.insecure = view_args.insecure;
 
     // Run TUI
     mdx_tui::run(app).context("TUI application error")?;
