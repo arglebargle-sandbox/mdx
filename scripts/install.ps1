@@ -54,7 +54,7 @@ try {
 }
 
 Write-Host ""
-Write-Host "mdx installed successfully to $installPath" -ForegroundColor Green
+Write-Host "$([char]0x2713) mdx installed successfully to $installPath" -ForegroundColor Green
 Write-Host ""
 
 # Check if install dir is in PATH
@@ -66,7 +66,7 @@ if ($userPath -notlike "*$installDir*") {
         "$userPath;$installDir",
         "User"
     )
-    Write-Host "PATH updated. Restart your terminal for changes to take effect." -ForegroundColor Green
+    Write-Host "$([char]0x2713) PATH updated. Restart your terminal for changes to take effect." -ForegroundColor Green
     Write-Host ""
     Write-Host "To use mdx immediately in this session, run:" -ForegroundColor Cyan
     Write-Host '  $env:Path += ";$env:LOCALAPPDATA\mdx"' -ForegroundColor White
