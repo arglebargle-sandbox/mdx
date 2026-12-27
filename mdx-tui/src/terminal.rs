@@ -7,7 +7,9 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
-use std::io;
+use std::cell::Cell;
+use std::sync::Once;
+use std::{io, panic};
 
 pub type Tui = Terminal<CrosstermBackend<io::Stdout>>;
 
@@ -24,15 +26,51 @@ pub fn sanitize_for_terminal(input: &str) -> String {
         .collect()
 }
 
+type Cleanup = fn() -> Result<()>;
+
+thread_local! {
+    // Only the thread running the TUI owns the console. A background worker
+    // panic must not tear down the active screen.
+    static PENDING_RESTORE: Cell<Option<Cleanup>> = const { Cell::new(None) };
+}
+
+fn install_panic_hook() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            // The hook runs before unwinding. Leave the alternate screen before
+            // printing diagnostics, and consume the guard's cleanup only once.
+            let _ = restore_pending();
+            previous(info);
+        }));
+    });
+}
+
+fn restore_pending() -> Result<()> {
+    if let Ok(Some(cleanup)) = PENDING_RESTORE.try_with(Cell::take) {
+        cleanup()?;
+    }
+    Ok(())
+}
+
 /// Undo the modes we have started enabling, including on error or panic.
-pub(super) struct RestoreGuard(Option<fn() -> Result<()>>);
+pub(super) struct RestoreGuard {
+    armed: bool,
+}
 
 impl RestoreGuard {
+    fn new(cleanup: Cleanup) -> Self {
+        PENDING_RESTORE.set(Some(cleanup));
+        Self { armed: true }
+    }
+
     pub(super) fn restore(&mut self) -> Result<()> {
-        match self.0.take() {
-            Some(cleanup) => cleanup(),
-            None => Ok(()),
+        // A suspended guard can drop after the editor's replacement guard arms.
+        if std::mem::take(&mut self.armed) {
+            restore_pending()?;
         }
+        Ok(())
     }
 }
 
@@ -44,17 +82,18 @@ impl Drop for RestoreGuard {
 
 /// Initialize the terminal. The caller takes responsibility for calling restore.
 pub fn init() -> Result<Tui> {
-    let (terminal, mut guard) = init_guarded()?;
-    guard.0 = None;
+    let (terminal, _guard) = init_guarded()?;
+    PENDING_RESTORE.set(None);
     Ok(terminal)
 }
 
 pub(super) fn init_guarded() -> Result<(Tui, RestoreGuard)> {
+    install_panic_hook();
     enable_raw_mode().context("Failed to enable raw mode")?;
     // Arm cleanup before each write since a command can fail partway through.
-    let mut guard = RestoreGuard(Some(restore_screen));
+    let guard = RestoreGuard::new(restore_screen);
     execute!(io::stdout(), EnterAlternateScreen).context("Failed to enter alternate screen")?;
-    guard.0 = Some(restore);
+    PENDING_RESTORE.set(Some(restore));
     execute!(io::stdout(), EnableMouseCapture).context("Failed to enable mouse capture")?;
 
     let backend = CrosstermBackend::new(io::stdout());
@@ -88,10 +127,10 @@ mod tests {
     fn guard_restores_on_unwind() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
         let result = std::panic::catch_unwind(|| {
-            let _guard = RestoreGuard(Some(|| {
+            let _guard = RestoreGuard::new(|| {
                 CALLS.fetch_add(1, Ordering::Relaxed);
                 Ok(())
-            }));
+            });
             panic!("draw failed");
         });
         assert!(result.is_err());
@@ -99,14 +138,58 @@ mod tests {
     }
 
     #[test]
+    fn panic_hook_restores_before_reporting_on_the_ui_thread() -> Result<()> {
+        // Exercise process-wide hooks in a child so parallel tests keep theirs.
+        const CHILD: &str = "MDX_TEST_PANIC_HOOK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "terminal::tests::panic_hook_restores_before_reporting_on_the_ui_thread",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            let stderr = String::from_utf8(output.stderr)?;
+            assert!(output.status.success(), "{stderr}");
+            assert_eq!(
+                stderr.lines().collect::<Vec<_>>(),
+                ["report worker", "restore", "report draw"]
+            );
+            return Ok(());
+        }
+
+        panic::set_hook(Box::new(|info| {
+            if let Some(message) = info.payload().downcast_ref::<&str>() {
+                eprintln!("report {message}");
+            }
+        }));
+        install_panic_hook();
+        let _ = panic::catch_unwind(|| {
+            let _guard = RestoreGuard::new(|| {
+                eprintln!("restore");
+                Ok(())
+            });
+            let _ = std::thread::spawn(|| panic!("worker")).join();
+            panic!("draw");
+        });
+        Ok(())
+    }
+
+    #[test]
     fn explicit_restore_reports_errors_without_repeating_cleanup_on_drop() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
-        let mut guard = RestoreGuard(Some(|| {
+        let mut guard = RestoreGuard::new(|| {
             CALLS.fetch_add(1, Ordering::Relaxed);
             anyhow::bail!("cleanup failed")
-        }));
+        });
         assert!(guard.restore().is_err());
+        let mut replacement = RestoreGuard::new(|| anyhow::bail!("replacement"));
         drop(guard);
+        assert_eq!(
+            replacement.restore().unwrap_err().to_string(),
+            "replacement"
+        );
         assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
