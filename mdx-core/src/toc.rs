@@ -34,15 +34,12 @@ pub(crate) fn extract_headings_up_to(rope: &Rope, limit: usize) -> Vec<Heading> 
         }
 
         // Check for ATX headings: ^#{1,6}\s+
-        if let Some(level) = parse_atx_heading(trimmed) {
-            let text = trimmed[level..].trim().to_string();
-            let anchor = make_anchor(&text);
-
+        if let Some((level, text)) = parse_atx_heading(trimmed_start) {
             headings.push(Heading {
-                level: level as u8,
-                text,
+                level,
+                text: text.to_owned(),
                 line: line_idx,
-                anchor,
+                anchor: make_anchor(text),
             });
         }
         // Check for Setext headings (look ahead to next line)
@@ -73,22 +70,17 @@ pub(crate) fn extract_headings_up_to(rope: &Rope, limit: usize) -> Vec<Heading> 
     headings
 }
 
-/// Parse ATX heading (returns level if valid, None otherwise)
-fn parse_atx_heading(line: &str) -> Option<usize> {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with('#') {
-        return None;
-    }
-
-    let hash_count = trimmed.chars().take_while(|&c| c == '#').count();
-    if hash_count > 6 {
+/// Parse the marker and title together, after removing leading whitespace.
+fn parse_atx_heading(line: &str) -> Option<(u8, &str)> {
+    let rest = line.trim_start_matches('#');
+    let level = line.len() - rest.len();
+    if !(1..=6).contains(&level) {
         return None;
     }
 
     // Must be followed by whitespace or be at end
-    let rest = &trimmed[hash_count..];
-    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace()) {
-        Some(hash_count)
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some((level as u8, rest.trim_start()))
     } else {
         None
     }
@@ -159,6 +151,16 @@ mod tests {
         assert_eq!(headings[2].level, 3);
         assert_eq!(headings[2].text, "Level 3");
         assert_eq!(headings[2].line, 2);
+    }
+
+    #[test]
+    fn indented_atx_headings_use_the_title_after_the_marker() {
+        let headings = extract_headings(&Rope::from("\u{a0}# Title\n  ## Café\n"));
+        assert_eq!(headings.len(), 2);
+        assert_eq!(headings[0].text, "Title");
+        assert_eq!(headings[0].anchor, "title");
+        assert_eq!(headings[1].level, 2);
+        assert_eq!(headings[1].text, "Café");
     }
 
     #[test]

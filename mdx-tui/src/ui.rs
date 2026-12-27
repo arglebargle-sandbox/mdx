@@ -318,9 +318,9 @@ fn render_markdown(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect
         return;
     }
 
-    // Get search query for highlighting (clone to avoid borrow issues)
+    // Normalize the search query once for all spans in this pane.
     let search_query = if !app.search_query.is_empty() {
-        Some(app.search_query.clone())
+        Some(app.search_query.to_lowercase())
     } else {
         None
     };
@@ -337,8 +337,7 @@ fn render_markdown(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect
         if trimmed_start.starts_with("```") {
             if !in_code_block {
                 // Opening fence - extract language and indentation
-                let indent = trimmed.len() - trimmed_start.len();
-                code_block_indent = indent;
+                code_block_indent = trimmed.bytes().take_while(u8::is_ascii_whitespace).count();
                 let lang = trimmed_start.strip_prefix("```").unwrap_or("").trim();
                 code_block_lang = if lang.is_empty() {
                     "plain".to_string()
@@ -509,8 +508,7 @@ fn render_markdown(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect
         if trimmed_start.starts_with("```") {
             if !in_code_block {
                 // Opening fence - extract language and indentation
-                let indent = trimmed.len() - trimmed_start.len();
-                code_block_indent = indent;
+                code_block_indent = trimmed.bytes().take_while(u8::is_ascii_whitespace).count();
                 let lang = trimmed_start.strip_prefix("```").unwrap_or("").trim();
                 code_block_lang = if lang.is_empty() {
                     "plain".to_string()
@@ -570,31 +568,20 @@ fn render_markdown(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect
         let is_code_block_line;
 
         if in_code_block {
-            // Inside code block - render with syntax highlighting and different background
-            // For indented code blocks (in list items), preserve the indentation
+            // A body line may have fewer leading spaces than its opening fence.
+            let indent = line_text
+                .bytes()
+                .take(code_block_indent)
+                .take_while(|&b| b == b' ')
+                .count();
             if code_block_indent > 0 {
-                // Add the indentation as plain text
-                let indent_str = " ".repeat(code_block_indent);
-                line_spans.push(Span::raw(indent_str));
-
-                // Render the code content (strip the indent from the line)
-                let code_content = if line_text.len() >= code_block_indent {
-                    &line_text[code_block_indent..]
-                } else {
-                    &line_text
-                };
-                line_spans.extend(render_code_line(
-                    code_content,
-                    &app.theme,
-                    search_query.as_deref(),
-                ));
-            } else {
-                line_spans.extend(render_code_line(
-                    &line_text,
-                    &app.theme,
-                    search_query.as_deref(),
-                ));
+                line_spans.push(Span::raw(" ".repeat(code_block_indent)));
             }
+            line_spans.extend(render_code_line(
+                &line_text[indent..],
+                &app.theme,
+                search_query.as_deref(),
+            ));
             is_code_block_line = true;
         } else {
             // Apply markdown styling to the line
@@ -701,7 +688,7 @@ fn render_markdown(frame: &mut Frame, app: &mut App, area: ratatui::layout::Rect
 
         // Detect if this is a list item and calculate continuation indent
         let list_indent = if !in_code_block {
-            detect_list_item_indent(&line_text)
+            parse_list_item(&line_text).map(|(marker, _, indent)| indent + marker.len())
         } else {
             None
         };
@@ -1408,106 +1395,62 @@ fn render_code_line(
     }
 
     // Apply search highlighting on top of syntax highlighting
-    if let Some(query) = search_query {
-        if !query.is_empty() {
-            spans = apply_search_highlighting_to_spans(spans, query);
+    if let Some(query) = search_query.filter(|query| !query.is_empty()) {
+        let mut highlighted = Vec::new();
+        for span in spans {
+            highlight_text_matches(&mut highlighted, &span.content, query, span.style);
         }
+        return highlighted;
     }
 
     spans
 }
 
-/// Apply search highlighting on top of existing styled spans
-/// Preserves the original foreground color but adds yellow background for matches
-fn apply_search_highlighting_to_spans(
-    spans: Vec<Span<'static>>,
+/// Match in lowercase as App::search does, but highlight whole original characters.
+fn highlight_text_matches(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
     query: &str,
-) -> Vec<Span<'static>> {
-    let mut result = Vec::new();
-    let query_lower = query.to_lowercase();
-
-    for span in spans {
-        let text = span.content.to_string();
-        let text_lower = text.to_lowercase();
-
-        // Find all matches in this span
-        let mut last_end = 0;
-        let mut has_match = false;
-
-        for (idx, _) in text_lower.match_indices(&query_lower) {
-            has_match = true;
-
-            // Add text before match (if any) with original style
-            if idx > last_end {
-                result.push(Span::styled(text[last_end..idx].to_string(), span.style));
-            }
-
-            // Add highlighted match - preserve fg color, add yellow bg
-            let match_style = span
-                .style
-                .bg(Color::Yellow)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD);
-
-            result.push(Span::styled(
-                text[idx..idx + query.len()].to_string(),
-                match_style,
-            ));
-
-            last_end = idx + query.len();
-        }
-
-        if has_match {
-            // Add remaining text after last match (if any) with original style
-            if last_end < text.len() {
-                result.push(Span::styled(text[last_end..].to_string(), span.style));
-            }
-        } else {
-            // No match in this span, keep it as-is
-            result.push(span);
-        }
+    base_style: Style,
+) {
+    if query.is_empty() {
+        spans.push(Span::styled(text.to_owned(), base_style));
+        return;
     }
 
-    result
-}
-
-/// Highlight text matches within a string
-fn highlight_text_matches(text: &str, query: &str, base_style: Style) -> Vec<Span<'static>> {
-    let mut spans = Vec::new();
-    let lower_text = text.to_lowercase();
-    let lower_query = query.to_lowercase();
-
+    let match_style = base_style
+        .bg(Color::Yellow)
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+    let mut chars = text.char_indices();
+    let mut lower_offset = 0;
     let mut last_end = 0;
 
-    for (idx, _) in lower_text.match_indices(&lower_query) {
-        // Add text before match
-        if idx > last_end {
-            spans.push(Span::styled(text[last_end..idx].to_string(), base_style));
+    for (idx, matched) in text.to_lowercase().match_indices(query) {
+        // Lowercasing can expand a character (İ → i + combining dot) or
+        // shrink it (K → k). Walk the source once, including partial matches.
+        let mut start = last_end;
+        let mut end = last_end;
+        for (pos, ch) in chars.by_ref() {
+            if lower_offset <= idx {
+                start = pos;
+            }
+            lower_offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            end = pos + ch.len_utf8();
+            if lower_offset >= idx + matched.len() {
+                break;
+            }
         }
-
-        // Add highlighted match
-        spans.push(Span::styled(
-            text[idx..idx + query.len()].to_string(),
-            Style::default()
-                .bg(Color::Yellow)
-                .fg(Color::Black)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-        last_end = idx + query.len();
+        if start > last_end {
+            spans.push(Span::styled(text[last_end..start].to_owned(), base_style));
+        }
+        spans.push(Span::styled(text[start..end].to_owned(), match_style));
+        last_end = end;
     }
 
-    // Add remaining text
-    if last_end < text.len() {
-        spans.push(Span::styled(text[last_end..].to_string(), base_style));
+    if last_end < text.len() || text.is_empty() {
+        spans.push(Span::styled(text[last_end..].to_owned(), base_style));
     }
-
-    // If no matches, return original text
-    if spans.is_empty() {
-        spans.push(Span::styled(text.to_string(), base_style));
-    }
-
-    spans
 }
 
 fn is_table_row(line: &str) -> bool {
@@ -1864,34 +1807,26 @@ fn render_table_block(
     (rendered, consumed)
 }
 
-/// Style a single line of markdown text
-/// Detect if a line is a list item and calculate the indent for continuation lines
-/// Returns Some(indent_width) if it's a list item, None otherwise
-fn detect_list_item_indent(line: &str) -> Option<usize> {
-    let trimmed_start = line.trim_start();
-    let leading_spaces = line.len() - trimmed_start.len();
-
-    // Check for unordered list (-, *, +)
-    if let Some(_rest) = trimmed_start.strip_prefix("- ") {
-        return Some(leading_spaces + 2); // "- " is 2 chars
-    } else if let Some(_rest) = trimmed_start.strip_prefix("* ") {
-        return Some(leading_spaces + 2); // "* " is 2 chars
-    } else if let Some(_rest) = trimmed_start.strip_prefix("+ ") {
-        return Some(leading_spaces + 2); // "+ " is 2 chars
+/// Share the marker, content and leading indent between styling and wrapping.
+fn parse_list_item(line: &str) -> Option<(&str, &str, usize)> {
+    let trimmed = line.trim_start();
+    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
+    let suffix = &trimmed[digits..];
+    let is_marker = if digits == 0 {
+        suffix.starts_with("- ") || suffix.starts_with("* ") || suffix.starts_with("+ ")
+    } else {
+        suffix.starts_with(". ") || suffix.starts_with(") ")
+    };
+    if !is_marker {
+        return None;
     }
 
-    // Check for ordered list (number followed by . or ))
-    if let Some(pos) = trimmed_start.find(|c| c == '.' || c == ')') {
-        let prefix = &trimmed_start[..pos];
-        if prefix.chars().all(|c| c.is_ascii_digit()) && trimmed_start.len() > pos + 1 {
-            // Marker is like "1. " or "1) " - pos + 2 chars
-            return Some(leading_spaces + pos + 2);
-        }
-    }
-
-    None
+    let (marker, content) = trimmed.split_at(digits + 2);
+    let indent = line.chars().take_while(|c| c.is_whitespace()).count();
+    Some((marker, content, indent))
 }
 
+/// Style a single line of markdown text
 fn style_markdown_line(
     line: &str,
     theme: &crate::theme::Theme,
@@ -1993,31 +1928,7 @@ fn style_markdown_line(
         return spans;
     }
 
-    // Check for list item (unordered: -, *, +)
-    let list_pattern = if let Some(rest) = line.trim_start().strip_prefix("- ") {
-        Some(("- ", rest, line.len() - line.trim_start().len()))
-    } else if let Some(rest) = line.trim_start().strip_prefix("* ") {
-        Some(("* ", rest, line.len() - line.trim_start().len()))
-    } else if let Some(rest) = line.trim_start().strip_prefix("+ ") {
-        Some(("+ ", rest, line.len() - line.trim_start().len()))
-    } else {
-        // Check for ordered list (number followed by . or ))
-        let trimmed_start = line.trim_start();
-        if let Some(pos) = trimmed_start.find(|c| c == '.' || c == ')') {
-            let prefix = &trimmed_start[..pos];
-            if prefix.chars().all(|c| c.is_ascii_digit()) && trimmed_start.len() > pos + 1 {
-                let rest = &trimmed_start[pos + 2..]; // Skip ". " or ") "
-                let marker = &trimmed_start[..pos + 2];
-                Some((marker, rest, line.len() - line.trim_start().len()))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
-
-    if let Some((marker, content, indent)) = list_pattern {
+    if let Some((marker, content, indent)) = parse_list_item(line) {
         // Add indentation
         if indent > 0 {
             spans.push(Span::raw(" ".repeat(indent)));
@@ -2091,7 +2002,7 @@ fn style_markdown_line(
     // If we didn't get any spans, just return the raw text
     if spans.is_empty() {
         if let Some(query) = search_query {
-            spans.extend(highlight_text_matches(line, query, theme.base));
+            highlight_text_matches(&mut spans, line, query, theme.base);
         } else {
             spans.push(Span::styled(line.to_string(), theme.base));
         }
@@ -2142,7 +2053,7 @@ fn style_inline_markdown(
 
                 // Apply search highlighting if query present
                 if let Some(query) = search_query {
-                    spans.extend(highlight_text_matches(&content, query, style));
+                    highlight_text_matches(&mut spans, &content, query, style);
                 } else {
                     spans.push(Span::styled(content.to_string(), style));
                 }
@@ -2150,7 +2061,7 @@ fn style_inline_markdown(
             Event::Code(code) => {
                 // Apply search highlighting to code if query present
                 if let Some(query) = search_query {
-                    spans.extend(highlight_text_matches(&code, query, code_style));
+                    highlight_text_matches(&mut spans, &code, query, code_style);
                 } else {
                     spans.push(Span::styled(code.to_string(), code_style));
                 }
@@ -3273,13 +3184,94 @@ mod security_tests {
 
 #[cfg(test)]
 mod utf8_rendering_tests {
-    use super::style_markdown_line;
+    use super::{draw, parse_list_item, render_code_line, style_markdown_line, App};
     use crate::theme::Theme;
-    use mdx_core::config::Config;
-    use ratatui::style::Color;
+    use mdx_core::{Config, Document};
+    use ratatui::{backend::TestBackend, style::Color, Terminal};
+    use tempfile::NamedTempFile;
 
     fn get_text_from_spans(spans: &[ratatui::text::Span]) -> String {
         spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn render_rows(input: &str, scroll: usize, query: &str) -> Vec<String> {
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), input).unwrap();
+        let (doc, warnings) = Document::load(file.path()).unwrap();
+        let mut config = Config::default();
+        #[cfg(feature = "watch")]
+        {
+            config.watch.enabled = false;
+        }
+        #[cfg(feature = "git")]
+        {
+            config.git.diff = false;
+        }
+        let mut app = App::new(config, doc, warnings);
+        app.search(query);
+        app.panes
+            .focused_pane_mut()
+            .unwrap()
+            .view
+            .set_scroll_line(scroll);
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(40)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn ordered_lists_require_digits_and_a_separator_for_styling_and_wrapping() {
+        for line in ["1.你好", "1)é", ". text", ") text", "1.23"] {
+            assert_eq!(parse_list_item(line), None);
+        }
+        assert_eq!(parse_list_item("  12) é"), Some(("12) ", "é", 2)));
+        let rows = render_rows(&format!("12. {}\n1.你好", "x".repeat(40)), 0, "");
+        assert_eq!(rows[2].find('x').unwrap(), rows[3].find('x').unwrap());
+        assert!(rows[4].replace(' ', "").contains("1.你好"));
+    }
+
+    #[test]
+    fn indented_fences_preserve_body_characters_even_when_scrolled() {
+        let input = " ```rust\né\nabc\n xyz\n ```";
+        for scroll in [0, 1] {
+            let rows = render_rows(input, scroll, "");
+            assert!(rows[2].contains('é'));
+            assert!(rows[3].contains("abc"));
+            assert!(rows[4].contains("xyz"));
+        }
+    }
+
+    #[test]
+    fn unicode_search_highlights_original_characters_in_prose_and_code() {
+        let theme = Theme::dark();
+        let config = Config::default();
+        let text = "İstanbulKİ";
+        let cases = [("i", "İİ"), ("tan", "tan"), ("k", "K"), ("\u{307}", "İİ")];
+        for (query, expected) in cases {
+            for spans in [
+                style_markdown_line(text, &theme, &config.render, Some(query)),
+                render_code_line(text, &theme, Some(query)),
+            ] {
+                assert_eq!(get_text_from_spans(&spans), text);
+                let highlighted: String = spans
+                    .iter()
+                    .filter(|span| span.style.bg == Some(Color::Yellow))
+                    .map(|span| span.content.as_ref())
+                    .collect();
+                assert_eq!(highlighted, expected);
+            }
+        }
+
+        let rows = render_rows("\u{a0}# Title\nİstanbul\n```\nİstanbul\n```", 0, "i");
+        assert!(rows[2].contains("Title"));
+        assert!(rows[3].contains("İstanbul"));
+        assert!(rows[4].contains("İstanbul"));
     }
 
     #[test]
