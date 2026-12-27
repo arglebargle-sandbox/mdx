@@ -1,6 +1,6 @@
 #!/bin/bash
 # MDX installer for Linux and macOS
-# Usage: curl -fsSL https://raw.githubusercontent.com/michiel/mdx/main/install.sh | bash
+# Usage: curl -fsSL https://raw.githubusercontent.com/michiel/mdx/main/scripts/install.sh | bash
 
 set -e
 
@@ -39,7 +39,7 @@ case "$OS" in
         ;;
     *)
         echo "Error: Unsupported OS $OS"
-        echo "For Windows, use: iwr -useb https://raw.githubusercontent.com/michiel/mdx/main/install.ps1 | iex"
+        echo "For Windows, use: iwr -useb https://raw.githubusercontent.com/michiel/mdx/main/scripts/install.ps1 | iex"
         exit 1
         ;;
 esac
